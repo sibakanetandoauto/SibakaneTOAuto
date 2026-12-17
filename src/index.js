@@ -1091,9 +1091,8 @@ app.post("/auth/recovery",async(c)=>{
   const body=await c.req.parseBody(),code=formValue(body,"recovery").replace(/\s|-/g,"").toUpperCase();
   if(!/^[A-F0-9]{16}$/.test(code)){await failChallenge(c,ch);return c.html(mfaHtml("Recovery code not accepted",'<p>Check the code and try again.</p><p><a class="btn" href="/auth/verify">Try again</a></p>'),401);}
   const hash=await hashRecovery(code);
-  const found=await c.env.DB.prepare("SELECT id FROM mfa_recovery_codes WHERE user_id=? AND code_hash=? AND used_at IS NULL LIMIT 1").bind(ch.user_id,hash).first();
-  if(!found){await failChallenge(c,ch);return c.html(mfaHtml("Recovery code not accepted",'<p>That code is invalid or already used.</p><p><a class="btn" href="/auth/verify">Try again</a></p>'),401);}
-  await c.env.DB.prepare("UPDATE mfa_recovery_codes SET used_at=CURRENT_TIMESTAMP WHERE id=? AND used_at IS NULL").bind(found.id).run();
+  const consumed=await c.env.DB.prepare("UPDATE mfa_recovery_codes SET used_at=CURRENT_TIMESTAMP WHERE user_id=? AND code_hash=? AND used_at IS NULL RETURNING id").bind(ch.user_id,hash).first();
+  if(!consumed){await failChallenge(c,ch);return c.html(mfaHtml("Recovery code not accepted",'<p>That code is invalid or already used.</p><p><a class="btn" href="/auth/verify">Try again</a></p>'),401);}
   await completeMfaLogin(c,ch.user_id);return redirect(c,"/");
 });
 
