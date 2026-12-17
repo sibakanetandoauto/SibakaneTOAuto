@@ -62,6 +62,25 @@ async function hashPassword(password) {
     .join("");
 }
 
+function b32e(bytes){const a="ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";let bits=0,v=0,o="";for(const x of bytes){v=(v<<8)|x;bits+=8;while(bits>=5){o+=a[(v>>>(bits-5))&31];bits-=5;}}if(bits)o+=a[(v<<(5-bits))&31];return o;}
+function b32d(str){const a="ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";let bits=0,v=0,o=[];for(const ch of String(str).toUpperCase().replace(/=|\\s/g,"")){const n=a.indexOf(ch);if(n<0)throw Error("Bad base32");v=(v<<5)|n;bits+=5;if(bits>=8){o.push((v>>>(bits-8))&255);bits-=8;}}return new Uint8Array(o);}
+function b64e(bytes){let x="";for(const b of bytes)x+=String.fromCharCode(b);return btoa(x);}
+function b64d(x){return Uint8Array.from(atob(x),c=>c.charCodeAt(0));}
+async function encTotpSecret(secret,env){if(!env.TOTP_ENCRYPTION_KEY)throw Error("TOTP_ENCRYPTION_KEY missing");const raw=b64d(env.TOTP_ENCRYPTION_KEY);if(raw.length!==32)throw Error("TOTP_ENCRYPTION_KEY must decode to 32 bytes");const k=await crypto.subtle.importKey("raw",raw,"AES-GCM",false,["encrypt"]);const iv=crypto.getRandomValues(new Uint8Array(12));const ct=await crypto.subtle.encrypt({name:"AES-GCM",iv},k,new TextEncoder().encode(secret));return "v1."+b64e(iv)+"."+b64e(new Uint8Array(ct));}
+async function decTotpSecret(value,env){if(!env.TOTP_ENCRYPTION_KEY)throw Error("TOTP_ENCRYPTION_KEY missing");const p=String(value).split(".");if(p.length!==3||p[0]!=="v1")throw Error("Bad encrypted secret");const raw=b64d(env.TOTP_ENCRYPTION_KEY);if(raw.length!==32)throw Error("TOTP_ENCRYPTION_KEY must decode to 32 bytes");const k=await crypto.subtle.importKey("raw",raw,"AES-GCM",false,["decrypt"]);const pt=await crypto.subtle.decrypt({name:"AES-GCM",iv:b64d(p[1])},k,b64d(p[2]));return new TextDecoder().decode(pt);}
+async function totp(secret,ms=Date.now()){const k=await crypto.subtle.importKey("raw",b32d(secret),{name:"HMAC",hash:"SHA-1"},false,["sign"]);let n=Math.floor(ms/30000);const msg=new Uint8Array(8);for(let i=7;i>=0;i--){msg[i]=n&255;n=Math.floor(n/256);}const h=new Uint8Array(await crypto.subtle.sign("HMAC",k,msg));const o=h[h.length-1]&15;const v=((h[o]&127)<<24)|((h[o+1]&255)<<16)|((h[o+2]&255)<<8)|(h[o+3]&255);return String(v%1000000).padStart(6,"0");}
+function ctEq(a,b){const x=new TextEncoder().encode(String(a)),y=new TextEncoder().encode(String(b));if(x.length!==y.length)return false;let d=0;for(let i=0;i<x.length;i++)d|=x[i]^y[i];return d===0;}
+async function validTotp(secret,code){code=String(code||"").replace(/\\s/g,"");if(!/^\\d{6}$/.test(code))return false;for(const drift of [-30000,0,30000])if(ctEq(await totp(secret,Date.now()+drift),code))return true;return false;}
+async function hashRecovery(code){const h=new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(code)));return Array.from(h,b=>b.toString(16).padStart(2,"0")).join("");}
+function challengeCookieId(c){const m=(c.req.header("Cookie")||"").match(/(?:^|;\\s*)mfa_challenge=([^;]+)/);if(!m)return null;try{return decodeURIComponent(m[1]);}catch{return m[1];}}
+function clearChallenge(c){c.header("Set-Cookie","mfa_challenge=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0");}
+async function newChallenge(c,userId){const id=crypto.randomUUID(),expires=new Date(Date.now()+300000).toISOString();await c.env.DB.prepare("INSERT INTO mfa_challenges(id,user_id,attempts,expires_at) VALUES(?,?,0,?)").bind(id,userId,expires).run();c.header("Set-Cookie","mfa_challenge="+encodeURIComponent(id)+"; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=300");}
+async function activeChallenge(c){const id=challengeCookieId(c);if(!id)return null;const row=await c.env.DB.prepare("SELECT * FROM mfa_challenges WHERE id=?").bind(id).first();if(!row||row.attempts>=5||Date.parse(row.expires_at)<=Date.now()){if(row)await c.env.DB.prepare("DELETE FROM mfa_challenges WHERE id=?").bind(id).run();clearChallenge(c);return null;}return row;}
+async function failChallenge(c,row){const n=Number(row.attempts)+1;await c.env.DB.prepare("UPDATE mfa_challenges SET attempts=attempts+1 WHERE id=?").bind(row.id).run();if(n>=5){await c.env.DB.prepare("DELETE FROM mfa_challenges WHERE id=?").bind(row.id).run();clearChallenge(c);}}
+async function completeMfaLogin(c,userId){const sid=crypto.randomUUID(),exp=new Date(Date.now()+604800000).toISOString();await c.env.DB.prepare("INSERT INTO sessions(id,user_id,expires_at,mfa_verified) VALUES(?,?,?,1)").bind(sid,userId,exp).run();const cid=challengeCookieId(c);if(cid)await c.env.DB.prepare("DELETE FROM mfa_challenges WHERE id=?").bind(cid).run();c.header("Set-Cookie","session_id="+encodeURIComponent(sid)+"; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=604800");clearChallenge(c);await logActivity(c,userId,"mfa_login","Authenticator verification completed");}
+function mfaHtml(title,body){return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title>${baseStyles()}<style>body{min-height:100vh;display:grid;place-items:center;background:linear-gradient(135deg,#6f2a91,#32104b);padding:20px}.mfa{max-width:520px;width:100%;background:white;border-radius:18px;padding:28px;border-top:6px solid var(--gold)}.secret{font:700 20px monospace;letter-spacing:2px;overflow-wrap:anywhere;background:#f3ebf7;padding:14px;border-radius:8px}</style></head><body><main class="mfa"><div class="section-label">Sibakane T &amp; O Auto Security</div><h1>${escapeHtml(title)}</h1>${body}<p class="small muted">Authenticator codes refresh every 30 seconds. Keep your recovery codes private.</p></main></body></html>`;}
+async function makeRecoveryCodes(c,userId){const codes=Array.from({length:10},()=>Array.from(crypto.getRandomValues(new Uint8Array(8)),b=>b.toString(16).padStart(2,"0")).join("").toUpperCase());await c.env.DB.prepare("DELETE FROM mfa_recovery_codes WHERE user_id=?").bind(userId).run();for(const code of codes)await c.env.DB.prepare("INSERT INTO mfa_recovery_codes(user_id,code_hash) VALUES(?,?)").bind(userId,await hashRecovery(code)).run();return codes;}
+
 function escapeHtml(value) {
   return String(value ?? "")
     .replaceAll("&", "&amp;")
@@ -209,6 +228,7 @@ async function getCurrentUser(c) {
           sessions.id AS session_id,
           sessions.user_id,
           sessions.expires_at,
+          sessions.mfa_verified,
           users.name,
           users.email,
           users.role,
@@ -217,6 +237,7 @@ async function getCurrentUser(c) {
         INNER JOIN users
           ON users.id = sessions.user_id
         WHERE sessions.id = ?
+          AND sessions.mfa_verified = 1
           AND users.active = 1
         LIMIT 1
       `)
@@ -1011,104 +1032,69 @@ app.get("/", async (c) => {
 app.post("/login", async (c) => {
   try {
     const body = await c.req.parseBody();
-
     const email = formValue(body, "email").toLowerCase();
     const password = String(body.password || "");
-
-    if (!email || !password) {
-      return c.html(
-        loginPage("Please enter your email and password."),
-        400
-      );
-    }
-
+    if (!email || !password) return c.html(loginPage("Please enter your email and password."), 400);
     const passwordHash = await hashPassword(password);
-
-    const user = await c.env.DB
-      .prepare(`
-        SELECT
-          id,
-          name,
-          email,
-          password_hash,
-          role,
-          active
-        FROM users
-        WHERE LOWER(email) = ?
-        LIMIT 1
-      `)
-      .bind(email)
-      .first();
-
-    if (!user || !user.active) {
-      return c.html(
-        loginPage("Invalid email or password."),
-        401
-      );
-    }
-
-    if (!ROLES.includes(user.role)) {
-      return c.html(
-        loginPage("This account has an invalid role."),
-        403
-      );
-    }
-
-    if (user.password_hash !== passwordHash) {
-      return c.html(
-        loginPage("Invalid email or password."),
-        401
-      );
-    }
-
-    const sessionId = crypto.randomUUID();
-
-    const expiresAt = new Date(
-      Date.now() + 7 * 24 * 60 * 60 * 1000
-    ).toISOString();
-
-    await c.env.DB
-      .prepare(`
-        INSERT INTO sessions
-        (id, user_id, expires_at)
-        VALUES (?, ?, ?)
-      `)
-      .bind(
-        sessionId,
-        user.id,
-        expiresAt
-      )
-      .run();
-
-    await logActivity(
-      c,
-      user.id,
-      "login",
-      "User logged into the system"
-    );
-
-    c.header(
-      "Set-Cookie",
-      [
-        `session_id=${encodeURIComponent(sessionId)}`,
-        "Path=/",
-        "HttpOnly",
-        "Secure",
-        "SameSite=Lax",
-        "Max-Age=604800"
-      ].join("; ")
-    );
-
-    return redirect(c, "/");
-
-  } catch (error) {
-    console.error("Login error:", error);
-
-    return c.html(
-      loginPage("Login system error. Please try again."),
-      500
-    );
+    const user = await c.env.DB.prepare("SELECT id,name,email,password_hash,role,active FROM users WHERE LOWER(email)=? LIMIT 1").bind(email).first();
+    if (!user || !user.active) return c.html(loginPage("Invalid email or password."), 401);
+    if (!ROLES.includes(user.role)) return c.html(loginPage("This account has an invalid role."), 403);
+    if (user.password_hash !== passwordHash) return c.html(loginPage("Invalid email or password."), 401);
+    await newChallenge(c,user.id);
+    const factor = await c.env.DB.prepare("SELECT enabled FROM user_mfa WHERE user_id=? LIMIT 1").bind(user.id).first();
+    return redirect(c,factor && factor.enabled ? "/auth/verify" : "/auth/setup");
+  } catch(error) {
+    console.error("Login error:",error);
+    return c.html(loginPage("Login system error. Please try again."),500);
   }
+});
+
+
+/* Mandatory TOTP enrolment and login verification */
+app.get("/auth/setup",async(c)=>{
+  const ch=await activeChallenge(c);if(!ch)return c.html(loginPage("Security setup expired. Please log in again."),401);
+  const row=await c.env.DB.prepare("SELECT secret_ciphertext,enabled FROM user_mfa WHERE user_id=?").bind(ch.user_id).first();
+  if(row&&row.enabled)return redirect(c,"/auth/verify");
+  let secret;
+  try{if(row)secret=await decTotpSecret(row.secret_ciphertext,c.env);else{secret=b32e(crypto.getRandomValues(new Uint8Array(20)));const encrypted=await encTotpSecret(secret,c.env);await c.env.DB.prepare("INSERT INTO user_mfa(user_id,secret_ciphertext,enabled) VALUES(?,?,0)").bind(ch.user_id,encrypted).run();}}
+  catch(e){console.error("MFA encryption configuration:",e);return c.html(mfaHtml("Security setup unavailable","<p>The platform encryption key is not configured. Contact the administrator.</p>"),503);}
+  const shown=secret.match(/.{1,4}/g).join(" ");
+  const body=`<p>In your authenticator app choose <b>Add account</b>, then <b>Enter setup key manually</b>. Account name: <b>Sibakane T &amp; O Auto</b>. Select time-based (TOTP).</p><div class="secret">${escapeHtml(shown)}</div><form method="POST" action="/auth/setup"><label>Six-digit authenticator code</label><input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required><button class="btn" type="submit">Verify and activate 2FA</button></form>`;
+  return c.html(mfaHtml("Set up two-factor authentication",body));
+});
+app.post("/auth/setup",async(c)=>{
+  const ch=await activeChallenge(c);if(!ch)return c.html(loginPage("Security setup expired. Please log in again."),401);
+  const body=await c.req.parseBody(),row=await c.env.DB.prepare("SELECT secret_ciphertext,enabled FROM user_mfa WHERE user_id=?").bind(ch.user_id).first();
+  if(!row||row.enabled)return redirect(c,"/auth/verify");
+  const secret=await decTotpSecret(row.secret_ciphertext,c.env);
+  if(!(await validTotp(secret,formValue(body,"code")))){await failChallenge(c,ch);return c.html(mfaHtml("Code not accepted",'<p>Enter the current six-digit code from your authenticator.</p><p><a class="btn" href="/auth/setup">Try again</a></p>'),401);}
+  await c.env.DB.prepare("UPDATE user_mfa SET enabled=1,enabled_at=CURRENT_TIMESTAMP WHERE user_id=?").bind(ch.user_id).run();
+  const codes=await makeRecoveryCodes(c,ch.user_id);await completeMfaLogin(c,ch.user_id);
+  const list=codes.map(escapeHtml).join("<br>");
+  return c.html(mfaHtml("Two-factor authentication enabled",`<p><b>Your account is protected.</b> Save these one-time recovery codes now. They will not be displayed again.</p><div class="secret">${list}</div><button class="btn" onclick="window.print()">Print recovery codes</button><p><a class="btn" href="/">Continue to your portal</a></p>`));
+});
+app.get("/auth/verify",async(c)=>{
+  const ch=await activeChallenge(c);if(!ch)return c.html(loginPage("Verification expired. Please log in again."),401);
+  const body=`<form method="POST" action="/auth/verify"><label>Authenticator code</label><input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required><button class="btn" type="submit">Verify and sign in</button></form><hr><h3>Lost access to your authenticator?</h3><form method="POST" action="/auth/recovery"><label>One-time recovery code</label><input name="recovery" autocomplete="off" required><button class="btn gray" type="submit">Use recovery code</button></form>`;
+  return c.html(mfaHtml("Verify your identity",body));
+});
+app.post("/auth/verify",async(c)=>{
+  const ch=await activeChallenge(c);if(!ch)return c.html(loginPage("Verification expired. Please log in again."),401);
+  const body=await c.req.parseBody(),row=await c.env.DB.prepare("SELECT secret_ciphertext,enabled FROM user_mfa WHERE user_id=?").bind(ch.user_id).first();
+  if(!row||!row.enabled)return redirect(c,"/auth/setup");
+  const secret=await decTotpSecret(row.secret_ciphertext,c.env);
+  if(!(await validTotp(secret,formValue(body,"code")))){await failChallenge(c,ch);return c.html(mfaHtml("Code not accepted",'<p>The code was incorrect or expired. Try again.</p><p><a class="btn" href="/auth/verify">Try again</a></p>'),401);}
+  await completeMfaLogin(c,ch.user_id);return redirect(c,"/");
+});
+app.post("/auth/recovery",async(c)=>{
+  const ch=await activeChallenge(c);if(!ch)return c.html(loginPage("Verification expired. Please log in again."),401);
+  const body=await c.req.parseBody(),code=formValue(body,"recovery").replace(/\\s|-/g,"").toUpperCase();
+  if(!/^[A-F0-9]{16}$/.test(code)){await failChallenge(c,ch);return c.html(mfaHtml("Recovery code not accepted",'<p>Check the code and try again.</p><p><a class="btn" href="/auth/verify">Try again</a></p>'),401);}
+  const hash=await hashRecovery(code);
+  const found=await c.env.DB.prepare("SELECT id FROM mfa_recovery_codes WHERE user_id=? AND code_hash=? AND used_at IS NULL LIMIT 1").bind(ch.user_id,hash).first();
+  if(!found){await failChallenge(c,ch);return c.html(mfaHtml("Recovery code not accepted",'<p>That code is invalid or already used.</p><p><a class="btn" href="/auth/verify">Try again</a></p>'),401);}
+  await c.env.DB.prepare("UPDATE mfa_recovery_codes SET used_at=CURRENT_TIMESTAMP WHERE id=? AND used_at IS NULL").bind(found.id).run();
+  await completeMfaLogin(c,ch.user_id);return redirect(c,"/");
 });
 
 /* =========================================================
