@@ -63,17 +63,17 @@ async function hashPassword(password) {
 }
 
 function b32e(bytes){const a="ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";let bits=0,v=0,o="";for(const x of bytes){v=(v<<8)|x;bits+=8;while(bits>=5){o+=a[(v>>>(bits-5))&31];bits-=5;}}if(bits)o+=a[(v<<(5-bits))&31];return o;}
-function b32d(str){const a="ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";let bits=0,v=0,o=[];for(const ch of String(str).toUpperCase().replace(/=|\\s/g,"")){const n=a.indexOf(ch);if(n<0)throw Error("Bad base32");v=(v<<5)|n;bits+=5;if(bits>=8){o.push((v>>>(bits-8))&255);bits-=8;}}return new Uint8Array(o);}
+function b32d(str){const a="ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";let bits=0,v=0,o=[];for(const ch of String(str).toUpperCase().replace(/=|\s/g,"")){const n=a.indexOf(ch);if(n<0)throw Error("Bad base32");v=(v<<5)|n;bits+=5;if(bits>=8){o.push((v>>>(bits-8))&255);bits-=8;}}return new Uint8Array(o);}
 function b64e(bytes){let x="";for(const b of bytes)x+=String.fromCharCode(b);return btoa(x);}
 function b64d(x){return Uint8Array.from(atob(x),c=>c.charCodeAt(0));}
 async function encTotpSecret(secret,env){if(!env.TOTP_ENCRYPTION_KEY)throw Error("TOTP_ENCRYPTION_KEY missing");const raw=b64d(env.TOTP_ENCRYPTION_KEY);if(raw.length!==32)throw Error("TOTP_ENCRYPTION_KEY must decode to 32 bytes");const k=await crypto.subtle.importKey("raw",raw,"AES-GCM",false,["encrypt"]);const iv=crypto.getRandomValues(new Uint8Array(12));const ct=await crypto.subtle.encrypt({name:"AES-GCM",iv},k,new TextEncoder().encode(secret));return "v1."+b64e(iv)+"."+b64e(new Uint8Array(ct));}
 async function decTotpSecret(value,env){if(!env.TOTP_ENCRYPTION_KEY)throw Error("TOTP_ENCRYPTION_KEY missing");const p=String(value).split(".");if(p.length!==3||p[0]!=="v1")throw Error("Bad encrypted secret");const raw=b64d(env.TOTP_ENCRYPTION_KEY);if(raw.length!==32)throw Error("TOTP_ENCRYPTION_KEY must decode to 32 bytes");const k=await crypto.subtle.importKey("raw",raw,"AES-GCM",false,["decrypt"]);const pt=await crypto.subtle.decrypt({name:"AES-GCM",iv:b64d(p[1])},k,b64d(p[2]));return new TextDecoder().decode(pt);}
 async function totp(secret,ms=Date.now()){const k=await crypto.subtle.importKey("raw",b32d(secret),{name:"HMAC",hash:"SHA-1"},false,["sign"]);let n=Math.floor(ms/30000);const msg=new Uint8Array(8);for(let i=7;i>=0;i--){msg[i]=n&255;n=Math.floor(n/256);}const h=new Uint8Array(await crypto.subtle.sign("HMAC",k,msg));const o=h[h.length-1]&15;const v=((h[o]&127)<<24)|((h[o+1]&255)<<16)|((h[o+2]&255)<<8)|(h[o+3]&255);return String(v%1000000).padStart(6,"0");}
 function ctEq(a,b){const x=new TextEncoder().encode(String(a)),y=new TextEncoder().encode(String(b));if(x.length!==y.length)return false;let d=0;for(let i=0;i<x.length;i++)d|=x[i]^y[i];return d===0;}
-async function validTotp(secret,code){code=String(code||"").replace(/\\s/g,"");if(!/^\\d{6}$/.test(code))return false;for(const drift of [-30000,0,30000])if(ctEq(await totp(secret,Date.now()+drift),code))return true;return false;}
+async function validTotp(secret,code){code=String(code||"").replace(/\s/g,"");if(!/^\d{6}$/.test(code))return false;for(const drift of [-30000,0,30000])if(ctEq(await totp(secret,Date.now()+drift),code))return true;return false;}
 async function hashRecovery(code){const h=new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(code)));return Array.from(h,b=>b.toString(16).padStart(2,"0")).join("");}
-function challengeCookieId(c){const m=(c.req.header("Cookie")||"").match(/(?:^|;\\s*)mfa_challenge=([^;]+)/);if(!m)return null;try{return decodeURIComponent(m[1]);}catch{return m[1];}}
-function clearChallenge(c){c.header("Set-Cookie","mfa_challenge=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0");}
+function challengeCookieId(c){const m=(c.req.header("Cookie")||"").match(/(?:^|;\s*)mfa_challenge=([^;]+)/);if(!m)return null;try{return decodeURIComponent(m[1]);}catch{return m[1];}}
+function clearChallenge(c){c.header("Set-Cookie","mfa_challenge=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",{append:true});}
 async function newChallenge(c,userId){const id=crypto.randomUUID(),expires=new Date(Date.now()+300000).toISOString();await c.env.DB.prepare("INSERT INTO mfa_challenges(id,user_id,attempts,expires_at) VALUES(?,?,0,?)").bind(id,userId,expires).run();c.header("Set-Cookie","mfa_challenge="+encodeURIComponent(id)+"; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=300");}
 async function activeChallenge(c){const id=challengeCookieId(c);if(!id)return null;const row=await c.env.DB.prepare("SELECT * FROM mfa_challenges WHERE id=?").bind(id).first();if(!row||row.attempts>=5||Date.parse(row.expires_at)<=Date.now()){if(row)await c.env.DB.prepare("DELETE FROM mfa_challenges WHERE id=?").bind(id).run();clearChallenge(c);return null;}return row;}
 async function failChallenge(c,row){const n=Number(row.attempts)+1;await c.env.DB.prepare("UPDATE mfa_challenges SET attempts=attempts+1 WHERE id=?").bind(row.id).run();if(n>=5){await c.env.DB.prepare("DELETE FROM mfa_challenges WHERE id=?").bind(row.id).run();clearChallenge(c);}}
@@ -1088,7 +1088,7 @@ app.post("/auth/verify",async(c)=>{
 });
 app.post("/auth/recovery",async(c)=>{
   const ch=await activeChallenge(c);if(!ch)return c.html(loginPage("Verification expired. Please log in again."),401);
-  const body=await c.req.parseBody(),code=formValue(body,"recovery").replace(/\\s|-/g,"").toUpperCase();
+  const body=await c.req.parseBody(),code=formValue(body,"recovery").replace(/\s|-/g,"").toUpperCase();
   if(!/^[A-F0-9]{16}$/.test(code)){await failChallenge(c,ch);return c.html(mfaHtml("Recovery code not accepted",'<p>Check the code and try again.</p><p><a class="btn" href="/auth/verify">Try again</a></p>'),401);}
   const hash=await hashRecovery(code);
   const found=await c.env.DB.prepare("SELECT id FROM mfa_recovery_codes WHERE user_id=? AND code_hash=? AND used_at IS NULL LIMIT 1").bind(ch.user_id,hash).first();
